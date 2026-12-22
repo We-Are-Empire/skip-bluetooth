@@ -90,22 +90,41 @@ internal enum ATTOutcome {
 internal func attOutcome(status: Int, gatt: BluetoothGatt, message: String? = nil) -> ATTOutcome {
     if status == BluetoothGatt.GATT_SUCCESS { return .success }
     if (status == 5 || status == 15) && !isDeviceBonded(gatt) { return .awaitBond }
-    return .failure(attParityError(status: status, message: message))
+    return .failure(attFailureError(status: status, gatt: gatt, message: message))
+}
+
+/// GATT_AUTH_FAIL: the pairing or encryption an operation waited for failed.
+internal let kGATTAuthFail = 137
+
+/// A failed ATT operation, classified with the bond state taken into account.
+///
+/// Android ends an operation with `GATT_AUTH_FAIL` when the pairing it raised is declined, wrong
+/// or times out. On a device that is not bonded that is a pairing that was not completed, never a
+/// bond the peer removed. The other statuses of `kAuthenticationStatuses` are ATT codes here, with
+/// meanings of their own (6 is "request not supported").
+internal func attFailureError(status: Int, gatt: BluetoothGatt, message: String? = nil) -> NSError {
+    if status == kGATTAuthFail && !isDeviceBonded(gatt) {
+        return pairingNotCompletedError(status: status)
+    }
+    return attParityError(status: status, message: message)
+}
+
+/// The pairing was cancelled, refused or timed out. skip-bluetooth-wrapper classifies on domain
+/// and code: `CBATTErrorDomain` 5 is "pairing was not completed", which is the same outcome
+/// `failOperationsAwaitingBond()` reports for a held operation.
+internal func pairingNotCompletedError(status: Int) -> NSError {
+    return NSError(domain: "CBATTErrorDomain", code: 5, userInfo: [
+        kGATTStatusKey: status,
+        NSLocalizedDescriptionKey: "Pairing was not completed",
+    ])
 }
 
 /// A connection failure classified with the bond state taken into account.
-///
-/// skip-bluetooth-wrapper is the one consumer, and it classifies on domain and
-/// code: `CBATTErrorDomain` 5 is "pairing was not completed", which is the same
-/// outcome `failOperationsAwaitingBond()` reports for a held operation.
 internal func connectionFailureError(status: Int, gatt: BluetoothGatt, message: String? = nil) -> NSError {
     if kAuthenticationStatuses.contains(status) && !isDeviceBonded(gatt) {
         // Never bonded: the pairing was cancelled, timed out, or was refused —
         // not a bond the peer removed.
-        return NSError(domain: "CBATTErrorDomain", code: 5, userInfo: [
-            kGATTStatusKey: status,
-            NSLocalizedDescriptionKey: "Pairing was not completed",
-        ])
+        return pairingNotCompletedError(status: status)
     }
     return connectionParityError(status: status, message: message)
 }
@@ -278,7 +297,7 @@ internal class BleGattCallback: BluetoothGattCallback {
             }
         } else {
             logger.debug("BleGattCallback.onServicesDiscovered: failed to discover services for \(address)")
-            let error = attParityError(status: state)
+            let error = attFailureError(status: state, gatt: gatt)
             BleCallbackPipeline.shared.dispatch {
                 peripheral.delegate?.peripheral(peripheral: peripheral, didDiscoverServices: error)
             }
