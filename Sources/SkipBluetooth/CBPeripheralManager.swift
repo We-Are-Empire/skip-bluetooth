@@ -45,7 +45,7 @@ public class CBPeripheralManager: CBManager {
     public convenience init() {
         super.init()
 
-        stateChangedHandler = {
+        stateChangedHandler = { _ in
             self.delegate?.peripheralManagerDidUpdateState(self)
         }
     }

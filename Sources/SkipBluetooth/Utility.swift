@@ -90,22 +90,41 @@ internal enum ATTOutcome {
 internal func attOutcome(status: Int, gatt: BluetoothGatt, message: String? = nil) -> ATTOutcome {
     if status == BluetoothGatt.GATT_SUCCESS { return .success }
     if (status == 5 || status == 15) && !isDeviceBonded(gatt) { return .awaitBond }
-    return .failure(attParityError(status: status, message: message))
+    return .failure(attFailureError(status: status, gatt: gatt, message: message))
+}
+
+/// GATT_AUTH_FAIL: the pairing or encryption an operation waited for failed.
+internal let kGATTAuthFail = 137
+
+/// A failed ATT operation, classified with the bond state taken into account.
+///
+/// Android ends an operation with `GATT_AUTH_FAIL` when the pairing it raised is declined, wrong
+/// or times out. On a device that is not bonded that is a pairing that was not completed, never a
+/// bond the peer removed. The other statuses of `kAuthenticationStatuses` are ATT codes here, with
+/// meanings of their own (6 is "request not supported").
+internal func attFailureError(status: Int, gatt: BluetoothGatt, message: String? = nil) -> NSError {
+    if status == kGATTAuthFail && !isDeviceBonded(gatt) {
+        return pairingNotCompletedError(status: status)
+    }
+    return attParityError(status: status, message: message)
+}
+
+/// The pairing was cancelled, refused or timed out. skip-bluetooth-wrapper classifies on domain
+/// and code: `CBATTErrorDomain` 5 is "pairing was not completed", which is the same outcome
+/// `failOperationsAwaitingBond()` reports for a held operation.
+internal func pairingNotCompletedError(status: Int) -> NSError {
+    return NSError(domain: "CBATTErrorDomain", code: 5, userInfo: [
+        kGATTStatusKey: status,
+        NSLocalizedDescriptionKey: "Pairing was not completed",
+    ])
 }
 
 /// A connection failure classified with the bond state taken into account.
-///
-/// skip-bluetooth-wrapper is the one consumer, and it classifies on domain and
-/// code: `CBATTErrorDomain` 5 is "pairing was not completed", which is the same
-/// outcome `failOperationsAwaitingBond()` reports for a held operation.
 internal func connectionFailureError(status: Int, gatt: BluetoothGatt, message: String? = nil) -> NSError {
     if kAuthenticationStatuses.contains(status) && !isDeviceBonded(gatt) {
         // Never bonded: the pairing was cancelled, timed out, or was refused —
         // not a bond the peer removed.
-        return NSError(domain: "CBATTErrorDomain", code: 5, userInfo: [
-            kGATTStatusKey: status,
-            NSLocalizedDescriptionKey: "Pairing was not completed",
-        ])
+        return pairingNotCompletedError(status: status)
     }
     return connectionParityError(status: status, message: message)
 }
@@ -209,8 +228,6 @@ internal final class BleCallbackPipeline {
 internal class BleGattCallback: BluetoothGattCallback {
     private let central: CBCentralManager
 
-    private(set) var services: [CBService]?
-
     var centralManagerDelegate: CBCentralManagerDelegate?
 
     init(central: CBCentralManager) {
@@ -224,7 +241,7 @@ internal class BleGattCallback: BluetoothGattCallback {
             return existing
         }
         // Create new peripheral and register it
-        let peripheral = CBPeripheral(gatt: gatt, gattDelegate: self)
+        let peripheral = CBPeripheral(gatt: gatt)
         central.registerConnectedPeripheral(peripheral, for: address)
         return peripheral
     }
@@ -233,30 +250,48 @@ internal class BleGattCallback: BluetoothGattCallback {
     override func onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
         let deviceAddress = gatt.device.address
 
-        if status == BluetoothGatt.GATT_SUCCESS {
-            if newState == BluetoothProfile.STATE_CONNECTED {
-                logger.debug("GattCallback.onConnectionStateChange: Connected to \(deviceAddress)")
-                let peripheral = getOrCreatePeripheral(for: gatt)
-                BleCallbackPipeline.shared.dispatch {
-                    self.centralManagerDelegate?.centralManagerDidConnect(self.central, peripheral)
-                }
-            } else {
-                logger.debug("GattCallback.onConnectionStateChange: Disconnected from \(deviceAddress)")
-                let peripheral = central.getPeripheral(for: deviceAddress) ?? CBPeripheral(gatt: gatt, gattDelegate: self)
-                central.clearConnectedDevice(address: deviceAddress)
-                gatt.close()
-                BleCallbackPipeline.shared.dispatch {
-                    self.centralManagerDelegate?.centralManagerDidDisconnectPeripheral(self.central, peripheral, nil)
-                }
+        if status == BluetoothGatt.GATT_SUCCESS && newState == BluetoothProfile.STATE_CONNECTED {
+            logger.debug("GattCallback.onConnectionStateChange: Connected to \(deviceAddress)")
+            let peripheral = getOrCreatePeripheral(for: gatt)
+            BleCallbackPipeline.shared.dispatch {
+                self.centralManagerDelegate?.centralManagerDidConnect(self.central, peripheral)
+            }
+            return
+        }
+
+        logger.debug("GattCallback.onConnectionStateChange: Ended for \(deviceAddress), status: \(status)")
+        let endedConnection = central.connectionEnded(gatt)
+        gatt.close()
+        guard let ended = endedConnection else {
+            logger.debug("GattCallback.onConnectionStateChange: \(deviceAddress) was already released")
+            return
+        }
+
+        if status == BluetoothGatt.GATT_SUCCESS || ended.wasCancelled {
+            let peripheral = ended.peripheral ?? CBPeripheral(gatt: gatt)
+            BleCallbackPipeline.shared.dispatch {
+                self.centralManagerDelegate?.centralManagerDidDisconnectPeripheral(self.central, peripheral, nil)
+            }
+        } else if let peripheral = ended.peripheral {
+            // The link was up, so this is a disconnection with a reason, as CoreBluetooth
+            // reports it, and not a connection that failed.
+            let error = connectionFailureError(status: status, gatt: gatt, message: "The connection was lost")
+            BleCallbackPipeline.shared.dispatch {
+                self.centralManagerDelegate?.centralManagerDidDisconnectPeripheral(self.central, peripheral, error)
             }
         } else {
-            logger.debug("GattCallback.onConnectionStateChange: Failed for \(deviceAddress), status: \(status)")
-            let peripheral = central.getPeripheral(for: deviceAddress) ?? CBPeripheral(gatt: gatt, gattDelegate: self)
-            central.clearConnectedDevice(address: deviceAddress)
-            gatt.close()
+            let peripheral = CBPeripheral(gatt: gatt)
             let error = connectionFailureError(status: status, gatt: gatt, message: "Central manager failed to connect. Status: \(status)")
             BleCallbackPipeline.shared.dispatch {
                 self.centralManagerDelegate?.centralManager(self.central, didFailToConnect: peripheral, error: error)
+            }
+        }
+
+        if ended.isConnectOutstanding {
+            // The old client is closed, so the connect asked for while it was closing can open
+            // its own.
+            BleCallbackPipeline.shared.dispatch {
+                self.central.connectIfRequested(gatt.device)
             }
         }
     }
@@ -271,14 +306,16 @@ internal class BleGattCallback: BluetoothGattCallback {
 
         if state == BluetoothGatt.GATT_SUCCESS {
             logger.debug("BleGattCallback.onServicesDiscovered: successfully discovered services for \(address)")
-            let services = gatt.services.map { $0.toService() }
-            self.services = Array(services)
+            let services = Array(gatt.services.map { $0.toService() })
             BleCallbackPipeline.shared.dispatch {
+                // One `BleGattCallback` serves every connection, so what was found belongs to
+                // the peripheral.
+                peripheral.recordDiscoveredServices(services)
                 peripheral.delegate?.peripheral(peripheral, nil)
             }
         } else {
             logger.debug("BleGattCallback.onServicesDiscovered: failed to discover services for \(address)")
-            let error = attParityError(status: state)
+            let error = attFailureError(status: state, gatt: gatt)
             BleCallbackPipeline.shared.dispatch {
                 peripheral.delegate?.peripheral(peripheral: peripheral, didDiscoverServices: error)
             }
