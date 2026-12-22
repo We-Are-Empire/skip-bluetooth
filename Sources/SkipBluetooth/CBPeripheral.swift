@@ -96,6 +96,11 @@ internal enum GattOperation {
     case writeDescriptorValue(BluetoothGattDescriptor, CBDescriptor, ByteArray)
 }
 
+/// How often, and how long after each refusal, a start Android refused is tried again. It refuses
+/// while another operation is still on its way through the stack, which clears within milliseconds.
+internal let kMaxStartRetries = 2
+internal let kStartRetrySeconds: Double = 0.1
+
 /// Which armed check a wait for a bond is running.
 internal enum BondWaitPhase {
     /// Looking again before asking: the stack's own pairing may already be in flight.
@@ -150,6 +155,14 @@ open class CBPeripheral: CBPeer {
     /// takes the next token, so a check armed for an earlier wait — or for an
     /// earlier connection — finds its token stale and does nothing.
     private var bondWaitToken = 0
+    /// How often in a row Android has refused to start the operation at the head of the queue.
+    private var refusedStarts = 0
+    /// The refused start a scheduled retry belongs to. Every operation taken off the queue takes
+    /// the next token, so a retry overtaken by a GATT callback does nothing.
+    private var startRetryToken = 0
+    /// Set when the link ends. Android starts nothing on an ended link, and CoreBluetooth reports
+    /// nothing for the operations it leaves behind.
+    private var hasLinkEnded = false
     /// Lock for thread-safe queue access
     private let queueLock = NSLock()
 
@@ -232,6 +245,7 @@ open class CBPeripheral: CBPeer {
         }
 
         isOperationInProgress = true
+        startRetryToken += 1
         let operation = operationQueue.removeFirst()
         currentOperation = operation
         queueLock.unlock()
@@ -247,78 +261,128 @@ open class CBPeripheral: CBPeer {
             return
         }
 
+        // Whether Android took the operation. When it did not, no GATT callback comes for it.
+        var started = false
         switch operation {
         case .readCharacteristic(let characteristic):
             logger.debug("CBPeripheral: Executing queued read for \(characteristic.uuid.uuidString)")
-            let result = gatt.readCharacteristic(characteristic.kotlin())
-            if result != true {
-                logger.error("CBPeripheral: Read operation failed to start")
-                // Operation failed to start, process next
-                processNextOperation()
-            }
+            started = gatt.readCharacteristic(characteristic.kotlin()) == true
 
         case .writeCharacteristic(let characteristic, let data, let type):
             logger.debug("CBPeripheral: Executing queued write for \(characteristic.uuid.uuidString)")
-            // BLE-audit F3: capture whether the write actually initiated. If it didn't,
-            // no onCharacteristicWrite callback fires, so a .withResponse write would wedge
-            // the operation queue forever — and the CCCD notify-enable write queued behind it
-            // would never run (sensor connects but never streams). Unstick on failure.
-            let writeStarted: Bool
             if Build.VERSION.SDK_INT >= 33 {
-                writeStarted = gatt.writeCharacteristic(characteristic.kotlin(), data.kotlin(), type.rawValue) == BluetoothStatusCodes.SUCCESS
+                started = gatt.writeCharacteristic(characteristic.kotlin(), data.kotlin(), type.rawValue) == BluetoothStatusCodes.SUCCESS
             } else {
                 characteristic.kotlin().setValue(data.kotlin())
                 characteristic.kotlin().setWriteType(type.rawValue)
-                writeStarted = gatt.writeCharacteristic(characteristic.kotlin())
-            }
-            if !writeStarted {
-                logger.error("CBPeripheral: Write operation failed to start")
-                processNextOperation()
-            } else if type == .withoutResponse {
-                // For writes without response, no completion callback — process next immediately
-                processNextOperation()
+                started = gatt.writeCharacteristic(characteristic.kotlin())
             }
 
         case .writeDescriptor(let descriptor, let value):
             logger.debug("CBPeripheral: Executing queued descriptor write")
-            // BLE-audit F3: unstick the queue if the descriptor write fails to initiate
-            // (else onDescriptorWrite never fires and the queue wedges — this IS the
-            // CCCD notify-enable path).
-            let descWriteStarted: Bool
             if Build.VERSION.SDK_INT >= 33 {
-                descWriteStarted = gatt.writeDescriptor(descriptor, value) == BluetoothStatusCodes.SUCCESS
+                started = gatt.writeDescriptor(descriptor, value) == BluetoothStatusCodes.SUCCESS
             } else {
                 descriptor.setValue(value)
-                descWriteStarted = gatt.writeDescriptor(descriptor)
-            }
-            if !descWriteStarted {
-                logger.error("CBPeripheral: Descriptor write failed to start")
-                processNextOperation()
+                started = gatt.writeDescriptor(descriptor)
             }
 
         case .readDescriptor(let androidDescriptor, let cbDescriptor):
             logger.debug("CBPeripheral: Executing queued descriptor read for \(cbDescriptor.uuid.uuidString)")
-            let result = gatt.readDescriptor(androidDescriptor)
-            if result != true {
-                logger.error("CBPeripheral: Descriptor read operation failed to start")
-                processNextOperation()
-            }
+            started = gatt.readDescriptor(androidDescriptor) == true
 
         case .writeDescriptorValue(let androidDescriptor, let cbDescriptor, let value):
             logger.debug("CBPeripheral: Executing queued descriptor write for \(cbDescriptor.uuid.uuidString)")
-            // BLE-audit F3: unstick the queue if the descriptor write fails to initiate.
-            let descValWriteStarted: Bool
             if Build.VERSION.SDK_INT >= 33 {
-                descValWriteStarted = gatt.writeDescriptor(androidDescriptor, value) == BluetoothStatusCodes.SUCCESS
+                started = gatt.writeDescriptor(androidDescriptor, value) == BluetoothStatusCodes.SUCCESS
             } else {
                 androidDescriptor.setValue(value)
-                descValWriteStarted = gatt.writeDescriptor(androidDescriptor)
-            }
-            if !descValWriteStarted {
-                logger.error("CBPeripheral: Descriptor write failed to start")
-                processNextOperation()
+                started = gatt.writeDescriptor(androidDescriptor)
             }
         }
+
+        guard started else {
+            operationDidNotStart(operation)
+            return
+        }
+        queueLock.lock()
+        refusedStarts = 0
+        queueLock.unlock()
+        if !awaitsCallback(operation) {
+            processNextOperation()
+        }
+    }
+
+    /// Whether the queue waits for this operation's GATT callback before it goes on. A write
+    /// without response is done once it has started.
+    private func awaitsCallback(_ operation: GattOperation) -> Bool {
+        switch operation {
+        case .writeCharacteristic(_, _, let type):
+            return type != CBCharacteristicWriteType.withoutResponse
+        default:
+            return true
+        }
+    }
+
+    /// Android refused to start an operation. It keeps its place at the head of the queue and is
+    /// tried again shortly, or as soon as another operation's callback shows the stack is free.
+    /// Once the retries are spent the delegate hears of the failure, before the next operation
+    /// starts, so a caller that counts its responses still matches each to its own request.
+    private func operationDidNotStart(_ operation: GattOperation) {
+        queueLock.lock()
+        if hasLinkEnded {
+            operationQueue.removeAll()
+            currentOperation = nil
+            isOperationInProgress = false
+            queueLock.unlock()
+            return
+        }
+        refusedStarts += 1
+        let isRetried = refusedStarts <= kMaxStartRetries
+        if isRetried {
+            operationQueue.insert(operation, at: 0)
+            currentOperation = nil
+        } else {
+            refusedStarts = 0
+        }
+        let token = startRetryToken
+        queueLock.unlock()
+
+        if isRetried {
+            logger.debug("CBPeripheral: Android refused to start an operation; trying again")
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: UInt64(kStartRetrySeconds * 1_000_000_000))
+                self.retryStart(token: token)
+            }
+            return
+        }
+
+        logger.error("CBPeripheral: Android refused to start an operation")
+        guard awaitsCallback(operation) else {
+            // CoreBluetooth reports nothing for a write without response.
+            processNextOperation()
+            return
+        }
+        BleCallbackPipeline.shared.dispatch {
+            self.deliverFailure(of: operation, error: self.notStartedError())
+            self.onOperationComplete()
+        }
+    }
+
+    /// The wait after a refused start has elapsed. A callback that came in the meantime has
+    /// already moved the queue on.
+    private func retryStart(token: Int) {
+        queueLock.lock()
+        let isDue = token == startRetryToken && !hasLinkEnded
+        queueLock.unlock()
+        if isDue {
+            processNextOperation()
+        }
+    }
+
+    /// `CBError.connectionFailed`: Android did not start the operation, and gave no GATT status.
+    private func notStartedError() -> NSError {
+        return connectionError(code: 10, status: 0, message: "The Bluetooth operation could not be started")
     }
 
     /// Called by BleGattCallback when an operation completes
@@ -455,10 +519,13 @@ open class CBPeripheral: CBPeer {
         queueLock.unlock()
     }
 
-    /// The link ended. The wait ends with it, so a check armed for it cannot
-    /// fail operations a later connection parks.
-    internal func cancelBondWait() {
+    /// The link ended, and its queued operations with it. So does any wait for
+    /// a bond: a check armed for it cannot fail operations a later connection
+    /// parks.
+    internal func linkEnded() {
         queueLock.lock()
+        hasLinkEnded = true
+        operationQueue.removeAll()
         bondWaitToken += 1
         bondRequested = false
         bondingSeen = false
@@ -503,19 +570,25 @@ open class CBPeripheral: CBPeer {
         logger.debug("CBPeripheral: Bonding did not complete — failing \(held.count) held operation(s)")
         for operation in held {
             let error = attParityError(status: 5, message: "Pairing was not completed")
-            switch operation {
-            case .readCharacteristic(let characteristic):
-                delegate?.peripheralDidUpdateValueFor(self, didUpdateValueFor: characteristic, error: error)
-            case .writeCharacteristic(let characteristic, _, _):
-                delegate?.peripheralDidWriteValueFor(self, didWriteValueFor: characteristic, error: error)
-            case .writeDescriptor(let descriptor, _):
-                let cbCharacteristic = CBCharacteristic(platformValue: descriptor.characteristic)
-                delegate?.peripheralDidWriteValueFor(self, didWriteValueFor: cbCharacteristic, error: error)
-            case .readDescriptor(_, let cbDescriptor):
-                delegate?.peripheralDidUpdateValueFor(self, didUpdateValueFor: cbDescriptor, error: error)
-            case .writeDescriptorValue(_, let cbDescriptor, _):
-                delegate?.peripheralDidWriteValueFor(self, didWriteValueFor: cbDescriptor, error: error)
-            }
+            deliverFailure(of: operation, error: error)
+        }
+    }
+
+    /// Tell the delegate an operation failed, through the callback that
+    /// answers that kind of operation.
+    private func deliverFailure(of operation: GattOperation, error: NSError) {
+        switch operation {
+        case .readCharacteristic(let characteristic):
+            delegate?.peripheralDidUpdateValueFor(self, didUpdateValueFor: characteristic, error: error)
+        case .writeCharacteristic(let characteristic, _, _):
+            delegate?.peripheralDidWriteValueFor(self, didWriteValueFor: characteristic, error: error)
+        case .writeDescriptor(let descriptor, _):
+            let cbCharacteristic = CBCharacteristic(platformValue: descriptor.characteristic)
+            delegate?.peripheralDidWriteValueFor(self, didWriteValueFor: cbCharacteristic, error: error)
+        case .readDescriptor(_, let cbDescriptor):
+            delegate?.peripheralDidUpdateValueFor(self, didUpdateValueFor: cbDescriptor, error: error)
+        case .writeDescriptorValue(_, let cbDescriptor, _):
+            delegate?.peripheralDidWriteValueFor(self, didWriteValueFor: cbDescriptor, error: error)
         }
     }
 
@@ -609,7 +682,16 @@ open class CBPeripheral: CBPeer {
         // TODO: Filter services in callback
 
         logger.debug("CBPeripheral.discoverService: discovering services...")
-        gatt?.discoverServices();
+        guard let gatt = gatt else {
+            logger.error("CBPeripheral.discoverServices: gatt is nil")
+            return
+        }
+        if !gatt.discoverServices() {
+            logger.error("CBPeripheral.discoverServices: Android refused to start the discovery")
+            BleCallbackPipeline.shared.dispatch {
+                self.delegate?.peripheral(self, didDiscoverServices: self.notStartedError())
+            }
+        }
     }
 
     @available(*, unavailable)
@@ -658,11 +740,14 @@ open class CBPeripheral: CBPeer {
         // setCharacteristicNotification is a local registration, not a GATT operation
         guard gatt.setCharacteristicNotification(characteristic.kotlin(), enabled) ?? false else {
             logger.warning("CBPeripheral.setNotifyValue: Failed to setup characteristic subscription")
+            failNotificationChange(for: characteristic, error: notStartedError())
             return
         }
 
         guard let descriptor = characteristic.kotlin().getDescriptor(java.util.UUID.fromString(CCCD)) else {
             logger.warning("CBPeripheral.setNotifyValue: Failed to find notification descriptor")
+            // 10 is `attributeNotFound`.
+            failNotificationChange(for: characteristic, error: attParityError(status: 10, message: "The characteristic has no notification descriptor"))
             return
         }
 
@@ -694,6 +779,14 @@ open class CBPeripheral: CBPeer {
         // Queue the descriptor write operation
         logger.debug("CBPeripheral.setNotifyValue: Queueing descriptor write for \(characteristic.uuid.uuidString)")
         queueOperation(.writeDescriptor(descriptor, value))
+    }
+
+    /// A subscription that could not be asked for is answered as CoreBluetooth
+    /// answers it, so the caller is not left waiting.
+    private func failNotificationChange(for characteristic: CBCharacteristic, error: NSError) {
+        BleCallbackPipeline.shared.dispatch {
+            self.delegate?.peripheralDidUpdateNotificationStateFor(self, didUpdateNotificationStateFor: characteristic, error: error)
+        }
     }
 
     /// Discovers the descriptors of a characteristic.

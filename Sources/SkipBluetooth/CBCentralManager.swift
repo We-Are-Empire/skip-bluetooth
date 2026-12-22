@@ -723,12 +723,12 @@ extension CBCentralManager {
         }
         stateLock.unlock()
 
-        // The links are going away, and with them any wait for a bond they asked
-        // for: nothing armed for one may act on a later connection. Outside the
-        // lock, because `cancelBondWait` takes the peripheral's own queue lock
-        // and no method here holds one lock across another.
+        // The links are going away, and with them their queued operations and any
+        // wait for a bond they asked for: nothing armed for one may act on a later
+        // connection. Outside the lock, because `linkEnded` takes the peripheral's
+        // own queue lock and no method here holds one lock across another.
         for peripheral in cleared {
-            peripheral.cancelBondWait()
+            peripheral.linkEnded()
         }
     }
 }
