@@ -209,8 +209,6 @@ internal final class BleCallbackPipeline {
 internal class BleGattCallback: BluetoothGattCallback {
     private let central: CBCentralManager
 
-    private(set) var services: [CBService]?
-
     var centralManagerDelegate: CBCentralManagerDelegate?
 
     init(central: CBCentralManager) {
@@ -224,7 +222,7 @@ internal class BleGattCallback: BluetoothGattCallback {
             return existing
         }
         // Create new peripheral and register it
-        let peripheral = CBPeripheral(gatt: gatt, gattDelegate: self)
+        let peripheral = CBPeripheral(gatt: gatt)
         central.registerConnectedPeripheral(peripheral, for: address)
         return peripheral
     }
@@ -242,7 +240,7 @@ internal class BleGattCallback: BluetoothGattCallback {
                 }
             } else {
                 logger.debug("GattCallback.onConnectionStateChange: Disconnected from \(deviceAddress)")
-                let peripheral = central.getPeripheral(for: deviceAddress) ?? CBPeripheral(gatt: gatt, gattDelegate: self)
+                let peripheral = central.getPeripheral(for: deviceAddress) ?? CBPeripheral(gatt: gatt)
                 central.clearConnectedDevice(address: deviceAddress)
                 gatt.close()
                 BleCallbackPipeline.shared.dispatch {
@@ -251,7 +249,7 @@ internal class BleGattCallback: BluetoothGattCallback {
             }
         } else {
             logger.debug("GattCallback.onConnectionStateChange: Failed for \(deviceAddress), status: \(status)")
-            let peripheral = central.getPeripheral(for: deviceAddress) ?? CBPeripheral(gatt: gatt, gattDelegate: self)
+            let peripheral = central.getPeripheral(for: deviceAddress) ?? CBPeripheral(gatt: gatt)
             central.clearConnectedDevice(address: deviceAddress)
             gatt.close()
             let error = connectionFailureError(status: status, gatt: gatt, message: "Central manager failed to connect. Status: \(status)")
@@ -271,9 +269,11 @@ internal class BleGattCallback: BluetoothGattCallback {
 
         if state == BluetoothGatt.GATT_SUCCESS {
             logger.debug("BleGattCallback.onServicesDiscovered: successfully discovered services for \(address)")
-            let services = gatt.services.map { $0.toService() }
-            self.services = Array(services)
+            let services = Array(gatt.services.map { $0.toService() })
             BleCallbackPipeline.shared.dispatch {
+                // One `BleGattCallback` serves every connection, so what was found belongs to
+                // the peripheral.
+                peripheral.recordDiscoveredServices(services)
                 peripheral.delegate?.peripheral(peripheral, nil)
             }
         } else {

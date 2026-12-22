@@ -109,8 +109,6 @@ open class CBPeripheral: CBPeer {
     private var _address: String?
     private let stateWatcher = PeripheralStateWatcher { self.state = $0 }
 
-    private var gattDelegate: BleGattCallback?
-
     internal let device: BluetoothDevice?
 
     /// Enables us to connect to this peripheral with the underlying Kotlin API
@@ -118,6 +116,9 @@ open class CBPeripheral: CBPeer {
 
     /// Per-peripheral delegate (allows different delegates for multiple connections)
     private var _delegate: (any CBPeripheralDelegate)?
+
+    /// The services this connection discovered, nil until discovery has answered
+    private var _services: [CBService]?
 
     /// Current MTU (Maximum Transmission Unit) for this connection
     /// Default BLE MTU is 23 bytes, updated when MTU is negotiated
@@ -177,14 +178,11 @@ open class CBPeripheral: CBPeer {
         self.gatt = nil
     }
 
-    internal init(gatt: BluetoothGatt, gattDelegate: BleGattCallback) {
+    internal init(gatt: BluetoothGatt) {
         super.init(macAddress: gatt.device.address)
         self._name = gatt.device.name
         self._address = gatt.device.address
         self.device = gatt.device
-        // Peripheral is now registered in CBCentralManager via registerConnectedPeripheral()
-        // rather than stored directly on the gattDelegate
-        self.gattDelegate = gattDelegate
         self.gatt = gatt
     }
 
@@ -201,7 +199,13 @@ open class CBPeripheral: CBPeer {
     open private(set) var state: CBPeripheralState = CBPeripheralState.disconnected
 
     open var services: [CBService]? {
-        gattDelegate?.services
+        _services
+    }
+
+    /// Records what service discovery found (called by BleGattCallback, on the main actor, just
+    /// before the delegate hears of it)
+    internal func recordDiscoveredServices(_ services: [CBService]) {
+        _services = services
     }
 
     // MARK: - Operation Queue Management
