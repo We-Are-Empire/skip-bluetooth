@@ -250,30 +250,48 @@ internal class BleGattCallback: BluetoothGattCallback {
     override func onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
         let deviceAddress = gatt.device.address
 
-        if status == BluetoothGatt.GATT_SUCCESS {
-            if newState == BluetoothProfile.STATE_CONNECTED {
-                logger.debug("GattCallback.onConnectionStateChange: Connected to \(deviceAddress)")
-                let peripheral = getOrCreatePeripheral(for: gatt)
-                BleCallbackPipeline.shared.dispatch {
-                    self.centralManagerDelegate?.centralManagerDidConnect(self.central, peripheral)
-                }
-            } else {
-                logger.debug("GattCallback.onConnectionStateChange: Disconnected from \(deviceAddress)")
-                let peripheral = central.getPeripheral(for: deviceAddress) ?? CBPeripheral(gatt: gatt)
-                central.clearConnectedDevice(address: deviceAddress)
-                gatt.close()
-                BleCallbackPipeline.shared.dispatch {
-                    self.centralManagerDelegate?.centralManagerDidDisconnectPeripheral(self.central, peripheral, nil)
-                }
+        if status == BluetoothGatt.GATT_SUCCESS && newState == BluetoothProfile.STATE_CONNECTED {
+            logger.debug("GattCallback.onConnectionStateChange: Connected to \(deviceAddress)")
+            let peripheral = getOrCreatePeripheral(for: gatt)
+            BleCallbackPipeline.shared.dispatch {
+                self.centralManagerDelegate?.centralManagerDidConnect(self.central, peripheral)
+            }
+            return
+        }
+
+        logger.debug("GattCallback.onConnectionStateChange: Ended for \(deviceAddress), status: \(status)")
+        let endedConnection = central.connectionEnded(gatt)
+        gatt.close()
+        guard let ended = endedConnection else {
+            logger.debug("GattCallback.onConnectionStateChange: \(deviceAddress) was already released")
+            return
+        }
+
+        if status == BluetoothGatt.GATT_SUCCESS || ended.wasCancelled {
+            let peripheral = ended.peripheral ?? CBPeripheral(gatt: gatt)
+            BleCallbackPipeline.shared.dispatch {
+                self.centralManagerDelegate?.centralManagerDidDisconnectPeripheral(self.central, peripheral, nil)
+            }
+        } else if let peripheral = ended.peripheral {
+            // The link was up, so this is a disconnection with a reason, as CoreBluetooth
+            // reports it, and not a connection that failed.
+            let error = connectionFailureError(status: status, gatt: gatt, message: "The connection was lost")
+            BleCallbackPipeline.shared.dispatch {
+                self.centralManagerDelegate?.centralManagerDidDisconnectPeripheral(self.central, peripheral, error)
             }
         } else {
-            logger.debug("GattCallback.onConnectionStateChange: Failed for \(deviceAddress), status: \(status)")
-            let peripheral = central.getPeripheral(for: deviceAddress) ?? CBPeripheral(gatt: gatt)
-            central.clearConnectedDevice(address: deviceAddress)
-            gatt.close()
+            let peripheral = CBPeripheral(gatt: gatt)
             let error = connectionFailureError(status: status, gatt: gatt, message: "Central manager failed to connect. Status: \(status)")
             BleCallbackPipeline.shared.dispatch {
                 self.centralManagerDelegate?.centralManager(self.central, didFailToConnect: peripheral, error: error)
+            }
+        }
+
+        if ended.isConnectOutstanding {
+            // The old client is closed, so the connect asked for while it was closing can open
+            // its own.
+            BleCallbackPipeline.shared.dispatch {
+                self.central.connectIfRequested(gatt.device)
             }
         }
     }

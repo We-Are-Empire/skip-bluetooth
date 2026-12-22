@@ -68,7 +68,12 @@ open class CBCentralManager: CBManager {
     // address opens no connection: nobody is waiting for it.
     private var requestedConnectAddresses: Set<String> = []
 
-    // BLE-audit F1: the four collections above are read on Android binder threads
+    // Addresses whose established link a caller has cancelled, until Android
+    // reports it closed. A connect asked for in between waits for that report,
+    // because the old client is still open.
+    private var closingAddresses: Set<String> = []
+
+    // BLE-audit F1: the collections above are read on Android binder threads
     // (every GATT callback runs `central.getPeripheral(...)` BEFORE its main-actor hop)
     // and mutated from both binder + main threads. With >1 sensor connected Android
     // delivers callbacks on independent binder threads → unsynchronized concurrent
@@ -96,14 +101,15 @@ open class CBCentralManager: CBManager {
     public convenience init() {
         super.init()
 
-        stateChangedHandler = {
-            // A radio leaving the powered-on state ends the scan without a callback, so the next
-            // request after power-on has to start one. Recorded before the delegate hears the
-            // change, because the delegate is what asks for the scan again.
-            if self.state != CBManagerState.poweredOn {
+        stateChangedHandler = { announcedState in
+            // A radio leaving the powered-on state ends the scan and every connection without a
+            // callback. Recorded before the delegate hears the change, because the delegate is
+            // what asks for the scan and the connections again.
+            if announcedState != BluetoothAdapter.STATE_ON || self.state != CBManagerState.poweredOn {
                 self.stateLock.lock()
                 self.scanGate.scanEnded()
                 self.stateLock.unlock()
+                self.endConnectionsWithRadio()
             }
             delegate?.centralManagerDidUpdateState(self)
         }
@@ -424,14 +430,18 @@ open class CBCentralManager: CBManager {
         requestedConnectAddresses.remove(address)
         let trackedGatt = connectedGatts[address]
         let isEstablished = connectedPeripherals[address] != nil
-        if !isEstablished, let pendingGatt = trackedGatt {
-            logger.debug("CBCentralManager.cancelPeripheralConnection: Cancelling pending connect to \(address)")
-            connectedGatts.removeValue(forKey: address)
+        if isEstablished {
+            closingAddresses.insert(address)
+        } else {
             connectedDeviceAddresses.remove(address)
-            pendingGatt.disconnect()
-            pendingGatt.close()
-            stateLock.unlock()
-            return
+            if let pendingGatt = trackedGatt {
+                logger.debug("CBCentralManager.cancelPeripheralConnection: Cancelling pending connect to \(address)")
+                connectedGatts.removeValue(forKey: address)
+                pendingGatt.disconnect()
+                pendingGatt.close()
+                stateLock.unlock()
+                return
+            }
         }
         stateLock.unlock()
 
@@ -577,6 +587,16 @@ open class CBCentralManager: CBManager {
     }
 }
 
+/// What the central held for a connection Android has reported ended.
+internal struct EndedConnection {
+    /// The peripheral, when the link had come up. Nil for an attempt that never connected.
+    let peripheral: CBPeripheral?
+    /// Whether a caller had cancelled the link, so its end is no error.
+    let wasCancelled: Bool
+    /// Whether a caller has asked to connect again since cancelling.
+    let isConnectOutstanding: Bool
+}
+
 // MARK: Private functions
 extension CBCentralManager {
     func tryConnect(to device: BluetoothDevice) {
@@ -596,10 +616,113 @@ extension CBCentralManager {
         stateLock.unlock()
 
         logger.log("CBCentralManager.connect: connecting to \(deviceAddress)")
-        let gatt = device.connectGatt(context, false, gattDelegate, BluetoothDevice.TRANSPORT_LE)
+        guard let gatt = device.connectGatt(context, false, gattDelegate, BluetoothDevice.TRANSPORT_LE) else {
+            // Android has no GATT service while Bluetooth is off, and no callback follows. Give
+            // the address up, or every later connect to it would be skipped.
+            logger.error("CBCentralManager.tryConnect: Android opened no connection to \(deviceAddress)")
+            stateLock.lock()
+            connectedDeviceAddresses.remove(deviceAddress)
+            requestedConnectAddresses.remove(deviceAddress)
+            stateLock.unlock()
+            let peripheral = CBPeripheral(device: device)
+            let error = connectionError(code: 10, status: 0, message: "Bluetooth is not available")
+            BleCallbackPipeline.shared.dispatch {
+                self.delegate?.centralManager(self, didFailToConnect: peripheral, error: error)
+            }
+            return
+        }
         stateLock.lock()
         connectedGatts[deviceAddress] = gatt
         stateLock.unlock()
+    }
+
+    /// Connect if a caller's connect to this device is still outstanding.
+    func connectIfRequested(_ device: BluetoothDevice) {
+        stateLock.lock()
+        let isRequested = requestedConnectAddresses.contains(device.address)
+        stateLock.unlock()
+        guard isRequested else {
+            logger.debug("CBCentralManager.connectIfRequested: no connect outstanding for \(device.address), not connecting")
+            return
+        }
+        tryConnect(to: device)
+    }
+
+    /// Android reported a connection ended: forget it, and say what it was (called by
+    /// BleGattCallback, on a binder thread). A connect asked for since the link was cancelled
+    /// stays outstanding.
+    /// - Returns: nil when the connection was already released here, so its end has been
+    ///   reported or needs no report.
+    func connectionEnded(_ gatt: BluetoothGatt) -> EndedConnection? {
+        let address = gatt.device.address
+        stateLock.lock()
+        let trackedGatt = connectedGatts[address]
+        if !connectedDeviceAddresses.contains(address) || (trackedGatt != nil && trackedGatt !== gatt) {
+            stateLock.unlock()
+            return nil
+        }
+        let peripheral = connectedPeripherals[address]
+        let wasCancelled = closingAddresses.contains(address)
+        let isConnectOutstanding = wasCancelled && requestedConnectAddresses.contains(address)
+        connectedDeviceAddresses.remove(address)
+        connectedPeripherals.removeValue(forKey: address)
+        connectedGatts.removeValue(forKey: address)
+        closingAddresses.remove(address)
+        if !isConnectOutstanding {
+            requestedConnectAddresses.remove(address)
+        }
+        stateLock.unlock()
+
+        // Outside the lock: `linkEnded` takes the peripheral's own.
+        peripheral?.linkEnded()
+        return EndedConnection(peripheral: peripheral, wasCancelled: wasCancelled, isConnectOutstanding: isConnectOutstanding)
+    }
+
+    /// The radio is off, and every connection and attempt with it. Android unregisters the GATT
+    /// clients without a state change for any of them, so each end is reported here, as
+    /// CoreBluetooth ends every link when it leaves the powered-on state. A second call finds
+    /// nothing left.
+    private func endConnectionsWithRadio() {
+        stateLock.lock()
+        let established = Array(connectedPeripherals.values)
+        var attempted: [BluetoothDevice] = []
+        for (address, gatt) in connectedGatts {
+            if connectedPeripherals[address] == nil {
+                attempted.append(gatt.device)
+            }
+            gatt.close()
+        }
+        let closing = closingAddresses
+        let requested = requestedConnectAddresses
+        connectedDeviceAddresses.removeAll()
+        requestedConnectAddresses.removeAll()
+        closingAddresses.removeAll()
+        connectedPeripherals.removeAll()
+        connectedGatts.removeAll()
+        stateLock.unlock()
+
+        let error = connectionError(code: 10, status: 0, message: "Bluetooth was turned off")
+        for peripheral in established {
+            peripheral.linkEnded()
+            let address = peripheral.address ?? ""
+            // A link the caller had cancelled ends without an error, and a connect it asked for
+            // since then fails.
+            let wasCancelled = closing.contains(address)
+            let isConnectOutstanding = wasCancelled && requested.contains(address)
+            let disconnectError: NSError? = wasCancelled ? nil : error
+            BleCallbackPipeline.shared.dispatch {
+                self.delegate?.centralManagerDidDisconnectPeripheral(self, peripheral, disconnectError)
+                if isConnectOutstanding {
+                    self.delegate?.centralManager(self, didFailToConnect: peripheral, error: error)
+                }
+            }
+        }
+        for device in attempted {
+            let peripheral = CBPeripheral(device: device)
+            BleCallbackPipeline.shared.dispatch {
+                self.delegate?.centralManager(self, didFailToConnect: peripheral, error: error)
+            }
+        }
     }
 
     /// Register a peripheral when connection succeeds (called by BleGattCallback)
@@ -616,14 +739,7 @@ extension CBCentralManager {
     /// that broadcast belongs to no caller.
     func onDeviceBonded(_ device: BluetoothDevice) {
         getPeripheral(for: device.address)?.resumeOperationsAwaitingBond()
-        stateLock.lock()
-        let isRequested = requestedConnectAddresses.contains(device.address)
-        stateLock.unlock()
-        guard isRequested else {
-            logger.debug("CBCentralManager.onDeviceBonded: no connect outstanding for \(device.address), not connecting")
-            return
-        }
-        tryConnect(to: device)
+        connectIfRequested(device)
     }
 
     /// Bonding ended without a bond. When it followed `BOND_BONDING` the
@@ -698,6 +814,7 @@ extension CBCentralManager {
             logger.debug("CBCentralManager.clearConnectedDevice: clearing address \(address)")
             connectedDeviceAddresses.remove(address)
             requestedConnectAddresses.remove(address)
+            closingAddresses.remove(address)
             if let peripheral = connectedPeripherals.removeValue(forKey: address) {
                 cleared.append(peripheral)
             }
@@ -717,6 +834,7 @@ extension CBCentralManager {
             }
             connectedDeviceAddresses.removeAll()
             requestedConnectAddresses.removeAll()
+            closingAddresses.removeAll()
             cleared = Array(connectedPeripherals.values)
             connectedPeripherals.removeAll()
             connectedGatts.removeAll()

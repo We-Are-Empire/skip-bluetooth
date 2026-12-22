@@ -14,7 +14,9 @@ import android.bluetooth.BluetoothAdapter
 open class CBManager {
     let context = ProcessInfo.processInfo.androidContext
     private let stateChangedReceiver: StateChangedReceiver
-    internal var stateChangedHandler: (() -> Void)?
+    /// Called with the adapter state each broadcast announces. It can differ from `state`, which
+    /// is read live: a process Android had frozen gets its broadcasts late.
+    internal var stateChangedHandler: ((Int) -> Void)?
 
     internal var bluetoothManager: BluetoothManager? {
         context.getSystemService(BluetoothManager.self.java)
@@ -37,8 +39,8 @@ open class CBManager {
     open class var authorization: CBManagerAuthorization { fatalError() }
 
     internal init() {
-        self.stateChangedReceiver = StateChangedReceiver {
-            stateChangedHandler?()
+        self.stateChangedReceiver = StateChangedReceiver { announcedState in
+            stateChangedHandler?(announcedState)
         }
         let filter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
         let context = ProcessInfo.processInfo.androidContext
@@ -50,8 +52,8 @@ open class CBManager {
     }
 
     private class StateChangedReceiver: BroadcastReceiver {
-        private var completion: () -> Void
-        init(completion: @escaping () -> Void) {
+        private var completion: (Int) -> Void
+        init(completion: @escaping (Int) -> Void) {
             self.completion = completion
         }
 
@@ -60,7 +62,7 @@ open class CBManager {
             switch (action) {
             case BluetoothAdapter.ACTION_STATE_CHANGED:
                 if let state = intent?.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR) {
-                    completion()
+                    completion(state)
                 } else {
                     logger.error("CBManager.StateChangedReceiver.onReceive: Unknown state")
                 }
